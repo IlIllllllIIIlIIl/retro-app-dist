@@ -1,5 +1,5 @@
 # Builds both apps (HuBBa Hotel, FunHotel) for every system and tests the self-update there. The source stays private: it is
-# loaded from the private repository with SOURCE_TOKEN (read only, that repository only). Everything here is public, so
+# loaded from the private repository with RETRO_APP_READ_TOKEN (read only, that repository only). Everything here is public, so
 # - packages, pictures and build logs are only stored encrypted (PACKAGE_KEY); build output never goes to the public log
 # - the workflow only starts by hand: secrets are never given to pull requests
 # Nothing is published or signed here, that happens on the release machine (scripts/release.mjs of the private repository).
@@ -31,12 +31,12 @@ jobs:
     steps:
       - id: commit
         env:
-          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          GH_TOKEN: ${{ secrets.RETRO_APP_READ_TOKEN }}
           PACKAGE_KEY: ${{ secrets.PACKAGE_KEY }}
           REF: ${{ inputs.ref }}
         run: |
-          [ -n "$GH_TOKEN" ] && [ -n "$PACKAGE_KEY" ] || { echo "::error::secret SOURCE_TOKEN or PACKAGE_KEY is not set"; exit 1; }
-          sha=$(gh api "repos/$SOURCE/commits/$REF" --jq .sha) || { echo "::error::SOURCE_TOKEN cannot read the source, or the ref does not exist"; exit 1; }
+          [ -n "$GH_TOKEN" ] && [ -n "$PACKAGE_KEY" ] || { echo "::error::secret RETRO_APP_READ_TOKEN or PACKAGE_KEY is not set"; exit 1; }
+          sha=$(gh api "repos/$SOURCE/commits/$REF" --jq .sha) || { echo "::error::RETRO_APP_READ_TOKEN cannot read the source, or the ref does not exist"; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
   desktop:
@@ -61,7 +61,7 @@ jobs:
         with:
           repository: ${{ env.SOURCE }}
           ref: ${{ needs.source.outputs.sha }}
-          token: ${{ secrets.SOURCE_TOKEN }}
+          token: ${{ secrets.RETRO_APP_READ_TOKEN }}
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
@@ -70,7 +70,7 @@ jobs:
         run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add ${{ matrix.rust }}
       - name: Classic
         env:
-          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          GH_TOKEN: ${{ secrets.RETRO_APP_READ_TOKEN }}
         run: |
           for hotel in hubba fun; do
             mkdir -p classic/build/$hotel
@@ -156,7 +156,7 @@ jobs:
         with:
           repository: ${{ env.SOURCE }}
           ref: ${{ needs.source.outputs.sha }}
-          token: ${{ secrets.SOURCE_TOKEN }}
+          token: ${{ secrets.RETRO_APP_READ_TOKEN }}
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
@@ -222,7 +222,7 @@ jobs:
         with:
           repository: ${{ env.SOURCE }}
           ref: ${{ needs.source.outputs.sha }}
-          token: ${{ secrets.SOURCE_TOKEN }}
+          token: ${{ secrets.RETRO_APP_READ_TOKEN }}
           persist-credentials: false
       - uses: docker/setup-qemu-action@v4 # only used where the machine cannot run the architecture itself
         with:
