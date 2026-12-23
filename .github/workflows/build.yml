@@ -1,0 +1,272 @@
+# Builds both apps (HuBBa Hotel, FunHotel) for every system and tests the self-update there. The source stays private: it is
+# loaded from the private repository with SOURCE_TOKEN (read only, that repository only). Everything here is public, so
+# - packages, pictures and build logs are only stored encrypted (PACKAGE_KEY); build output never goes to the public log
+# - the workflow only starts by hand: secrets are never given to pull requests
+# Nothing is published or signed here, that happens on the release machine (scripts/release.mjs of the private repository).
+name: Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of the source
+        default: main
+
+permissions: {}
+
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+env:
+  SOURCE: IlIllllllIIIlIIl/retro-app
+
+jobs:
+  # one commit for all systems, also when the branch moves during the build
+  source:
+    name: Source
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - id: commit
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          PACKAGE_KEY: ${{ secrets.PACKAGE_KEY }}
+          REF: ${{ inputs.ref }}
+        run: |
+          [ -n "$GH_TOKEN" ] && [ -n "$PACKAGE_KEY" ] || { echo "::error::secret SOURCE_TOKEN or PACKAGE_KEY is not set"; exit 1; }
+          sha=$(gh api "repos/$SOURCE/commits/$REF" --jq .sha) || { echo "::error::SOURCE_TOKEN cannot read the source, or the ref does not exist"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    name: ${{ matrix.name }}
+    needs: source
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS, os: macos-15, triple: universal-apple-darwin, rust: "aarch64-apple-darwin x86_64-apple-darwin", bundles: "app,dmg", payload: macos, test: aarch64-apple-darwin }
+          - { name: Windows x64, os: windows-2022, triple: x86_64-pc-windows-msvc, rust: x86_64-pc-windows-msvc, bundles: nsis, payload: windows, test: x86_64-pc-windows-msvc }
+          - { name: Windows x86, os: windows-2022, triple: i686-pc-windows-msvc, rust: i686-pc-windows-msvc, bundles: nsis, payload: windows, test: i686-pc-windows-msvc }
+          # built on x64: ARM machines are not offered to every private repository, so no self-update test
+          - { name: Windows ARM64, os: windows-2022, triple: aarch64-pc-windows-msvc, rust: aarch64-pc-windows-msvc, bundles: nsis, payload: windows, test: "" }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.source.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add ${{ matrix.rust }}
+      - name: Classic
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          for hotel in hubba fun; do
+            mkdir -p classic/build/$hotel
+            gh release download classic-payload -R "$SOURCE" -p "$hotel-${{ matrix.payload }}.tar.gz" -O payload.tar.gz
+            tar xzf payload.tar.gz -C classic/build/$hotel && rm payload.tar.gz
+            info=$(find classic/build/$hotel -name hubba-classic.json | head -1)
+            grep -q "\"hotel\":\"$hotel\",\"target\":\"prod\"" "$info" || { echo "[ERROR][classic] not the live build of $hotel: $(cat "$info")"; exit 1; }
+          done
+      - name: Build HuBBa Hotel
+        env:
+          HOTEL_BRAND: hubba
+        run: |
+          exec >> build.log 2>&1
+          printf '{"bundle":{"createUpdaterArtifacts":false}}' > ci.conf.json
+          npx --yes @tauri-apps/cli@2 build --ci --target ${{ matrix.triple }} --bundles ${{ matrix.bundles }} --config ci.conf.json
+          node scripts/build/collect.mjs hubba ${{ matrix.triple }}
+      - name: Build FunHotel
+        env:
+          HOTEL_BRAND: fun
+        run: |
+          exec >> build.log 2>&1
+          npx --yes @tauri-apps/cli@2 build --ci --target ${{ matrix.triple }} --bundles ${{ matrix.bundles }} --config ci.conf.json --config src-tauri/tauri.fun.conf.json --config src-tauri/tauri.fun.${{ matrix.payload }}.conf.json
+          node scripts/build/collect.mjs fun ${{ matrix.triple }}
+      - name: Encrypt out
+        env:
+          PACKAGE_KEY: ${{ secrets.PACKAGE_KEY }}
+        shell: bash
+        run: tar czf - out | openssl enc -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 -pass env:PACKAGE_KEY -out packages.bin
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.triple }}
+          path: packages.bin
+          if-no-files-found: error
+          retention-days: 14
+      - name: Installer and uninstaller test
+        if: runner.os == 'Windows' && matrix.test != ''
+        run: |
+          failed=0
+          for setup in out/*-setup.exe; do node scripts/test_installer.mjs "$setup" pictures || failed=1; done
+          exit $failed
+      - name: Encrypt pictures
+        if: ${{ !cancelled() && runner.os == 'Windows' && matrix.test != '' }}
+        env:
+          PACKAGE_KEY: ${{ secrets.PACKAGE_KEY }}
+        shell: bash
+        run: tar czf - pictures | openssl enc -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 -pass env:PACKAGE_KEY -out pictures.bin
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && runner.os == 'Windows' && matrix.test != '' }}
+        with:
+          name: pictures-${{ matrix.triple }}
+          path: pictures.bin
+          if-no-files-found: error
+          retention-days: 14
+      - name: Self-update test
+        if: ${{ !cancelled() && matrix.test != '' }}
+        run: BUILD_TARGET=${{ matrix.test }} node scripts/test_update.mjs 2>> build.log # compiler output stays private
+      - name: Encrypt build.log
+        if: failure() && hashFiles('build.log') != ''
+        env:
+          PACKAGE_KEY: ${{ secrets.PACKAGE_KEY }}
+        shell: bash
+        run: tar czf - build.log | openssl enc -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 -pass env:PACKAGE_KEY -out log.bin
+      - uses: actions/upload-artifact@v7
+        if: failure() && hashFiles('build.log') != ''
+        with:
+          name: log-${{ matrix.triple }}
+          path: log.bin
+          if-no-files-found: error
+          retention-days: 14
+
+  # last release of the old Electron apps, which installs the new one (migration/)
+  migration:
+    name: Old app to new app
+    needs: [source, desktop]
+    if: ${{ !cancelled() && needs.source.result == 'success' }}
+    runs-on: windows-2022
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.source.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Build
+        run: |
+          exec >> build.log 2>&1
+          node migration/build.mjs hubba
+          node migration/build.mjs fun
+      - name: Collect
+        run: |
+          for b in hubba fun; do mkdir -p out/$b; find migration/dist/$b -type f \( -name '*.exe' -o -name '*.7z' -o -name latest.yml \) -not -path '*unpacked*' -not -path '*/.*' -exec cp {} out/$b/ \; ; ls -l out/$b; done
+      - name: Encrypt out
+        env:
+          PACKAGE_KEY: ${{ secrets.PACKAGE_KEY }}
+        shell: bash
+        run: tar czf - out | openssl enc -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 -pass env:PACKAGE_KEY -out packages.bin
+      - uses: actions/upload-artifact@v7
+        with:
+          name: migration
+          path: packages.bin
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages-x86_64-pc-windows-msvc
+          path: new
+      - name: Decrypt packages
+        env:
+          PACKAGE_KEY: ${{ secrets.PACKAGE_KEY }}
+        run: openssl enc -d -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 -pass env:PACKAGE_KEY -in new/packages.bin | tar xzf - -C new --strip-components=1
+      - run: node migration/test.mjs hubba new
+      - run: node migration/test.mjs fun new
+      - name: Encrypt build.log
+        if: failure() && hashFiles('build.log') != ''
+        env:
+          PACKAGE_KEY: ${{ secrets.PACKAGE_KEY }}
+        shell: bash
+        run: tar czf - build.log | openssl enc -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 -pass env:PACKAGE_KEY -out log.bin
+      - uses: actions/upload-artifact@v7
+        if: failure() && hashFiles('build.log') != ''
+        with:
+          name: log-migration
+          path: log.bin
+          if-no-files-found: error
+          retention-days: 14
+
+  linux:
+    name: Linux ${{ matrix.name }}
+    needs: source
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x64, os: ubuntu-24.04, platform: linux/amd64, image: "ubuntu:22.04" }
+          - { name: x86, os: ubuntu-24.04, platform: linux/386, image: "debian:12" }
+          - { name: ARM64, os: ubuntu-24.04-arm, platform: linux/arm64, image: "ubuntu:22.04" }
+          - { name: ARMv7, os: ubuntu-24.04-arm, platform: linux/arm/v7, image: "ubuntu:22.04" }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.source.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4 # only used where the machine cannot run the architecture itself
+        with:
+          platforms: arm
+      # AppImages carry "AI\x02" in their ELF header, which the registration above does not match: without this neither the
+      # packaging tools nor the finished app start in the emulated container ("Exec format error")
+      - name: Emulated AppImages
+        if: matrix.name == 'ARMv7'
+        run: |
+          docker create --name qemu tonistiigi/binfmt >/dev/null
+          sudo docker cp qemu:/usr/bin/qemu-arm /usr/local/bin/qemu-arm-appimage && docker rm qemu >/dev/null
+          printf '%s' ':qemu-arm-appimage:M::\x7fELF\x01\x01\x01\x00AI\x02\x00\x00\x00\x00\x00\x02\x00\x28\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/local/bin/qemu-arm-appimage:POCF' | sudo tee /proc/sys/fs/binfmt_misc/register >/dev/null
+          curl -fsSLo "$RUNNER_TEMP/tool" https://github.com/tauri-apps/binary-releases/releases/download/linuxdeploy-07333c6/linuxdeploy-armhf.AppImage
+          chmod +x "$RUNNER_TEMP/tool"
+          docker run --rm --platform linux/arm/v7 -e APPIMAGE_EXTRACT_AND_RUN=1 -v "$RUNNER_TEMP/tool:/tool" ubuntu:22.04 /tool --version
+      # packages first: a failing test must not cost the build
+      - run: docker run --name build --platform ${{ matrix.platform }} -v "$PWD:/work" ${{ matrix.image }} /work/scripts/build/linux.sh build >> build.log 2>&1
+      - name: Encrypt out
+        env:
+          PACKAGE_KEY: ${{ secrets.PACKAGE_KEY }}
+        shell: bash
+        run: tar czf - out | openssl enc -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 -pass env:PACKAGE_KEY -out packages.bin
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-linux-${{ matrix.name }}
+          path: packages.bin
+          if-no-files-found: error
+          retention-days: 14
+      - name: Self-update test
+        run: |
+          # the test builds the app twice more: the disk of the machine is too small to keep the first builds as well
+          sudo rm -rf src-tauri/target /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          docker commit build tested # with everything the build has installed
+          docker run --rm --platform ${{ matrix.platform }} -v "$PWD:/work" tested /work/scripts/build/linux.sh test 2>> build.log
+      - name: Encrypt build.log
+        if: failure() && hashFiles('build.log') != ''
+        env:
+          PACKAGE_KEY: ${{ secrets.PACKAGE_KEY }}
+        shell: bash
+        run: tar czf - build.log | openssl enc -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 -pass env:PACKAGE_KEY -out log.bin
+      - uses: actions/upload-artifact@v7
+        if: failure() && hashFiles('build.log') != ''
+        with:
+          name: log-linux-${{ matrix.name }}
+          path: log.bin
+          if-no-files-found: error
+          retention-days: 14
