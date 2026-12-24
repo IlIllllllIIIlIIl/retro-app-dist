@@ -252,11 +252,12 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Self-update test
+        shell: bash # with pipefail; xvfb-run mixes compiler output into the normal output, only results may be public
         run: |
           # the test builds the app twice more: the disk of the machine is too small to keep the first builds as well
           sudo rm -rf src-tauri/target /usr/share/dotnet /usr/local/lib/android /opt/ghc
           docker commit build tested # with everything the build has installed
-          docker run --rm --platform ${{ matrix.platform }} -v "$PWD:/work" tested /work/scripts/build/linux.sh test 2>> build.log
+          docker run --rm --platform ${{ matrix.platform }} -v "$PWD:/work" tested /work/scripts/build/linux.sh test 2>> build.log | tee -a build.log | grep -E '^(PASS|FAIL|RESULT) '
       - name: Encrypt build.log
         if: failure() && hashFiles('build.log') != ''
         env:
