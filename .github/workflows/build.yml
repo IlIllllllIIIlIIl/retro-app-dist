@@ -11,6 +11,10 @@ on:
       ref:
         description: Branch, tag or commit of the source
         default: main
+      linux:
+        description: Build Linux too (needed for a release, ARMv7 takes hours)
+        type: boolean
+        default: true
 
 permissions: {}
 
@@ -51,8 +55,7 @@ jobs:
           - { name: macOS, os: macos-15, triple: universal-apple-darwin, rust: "aarch64-apple-darwin x86_64-apple-darwin", bundles: "app,dmg", payload: macos, test: aarch64-apple-darwin }
           - { name: Windows x64, os: windows-2022, triple: x86_64-pc-windows-msvc, rust: x86_64-pc-windows-msvc, bundles: nsis, payload: windows, test: x86_64-pc-windows-msvc }
           - { name: Windows x86, os: windows-2022, triple: i686-pc-windows-msvc, rust: i686-pc-windows-msvc, bundles: nsis, payload: windows, test: i686-pc-windows-msvc }
-          # built on x64: ARM machines are not offered to every private repository, so no self-update test
-          - { name: Windows ARM64, os: windows-2022, triple: aarch64-pc-windows-msvc, rust: aarch64-pc-windows-msvc, bundles: nsis, payload: windows, test: "" }
+          - { name: Windows ARM64, os: windows-11-arm, triple: aarch64-pc-windows-msvc, rust: aarch64-pc-windows-msvc, bundles: nsis, payload: windows, test: aarch64-pc-windows-msvc }
     defaults:
       run:
         shell: bash
@@ -207,6 +210,7 @@ jobs:
   linux:
     name: Linux ${{ matrix.name }}
     needs: source
+    if: ${{ inputs.linux }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     strategy:
