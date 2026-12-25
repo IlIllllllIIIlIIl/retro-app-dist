@@ -15,6 +15,9 @@ on:
         description: Build Linux too (needed for a release, ARMv7 takes hours)
         type: boolean
         default: true
+      packages_run:
+        description: Only build "Old app to new app" again, tested with the packages of this run id
+        default: ""
 
 permissions: {}
 
@@ -46,6 +49,7 @@ jobs:
   desktop:
     name: ${{ matrix.name }}
     needs: source
+    if: ${{ !inputs.packages_run }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -150,6 +154,8 @@ jobs:
     needs: [source, desktop]
     if: ${{ !cancelled() && needs.source.result == 'success' }}
     runs-on: windows-2022
+    permissions:
+      actions: read # packages of another run
     timeout-minutes: 40
     defaults:
       run:
@@ -187,6 +193,8 @@ jobs:
         with:
           name: packages-x86_64-pc-windows-msvc
           path: new
+          run-id: ${{ inputs.packages_run || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Decrypt packages
         env:
           PACKAGE_KEY: ${{ secrets.PACKAGE_KEY }}
@@ -210,7 +218,7 @@ jobs:
   linux:
     name: Linux ${{ matrix.name }}
     needs: source
-    if: ${{ inputs.linux }}
+    if: ${{ inputs.linux && !inputs.packages_run }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     strategy:
